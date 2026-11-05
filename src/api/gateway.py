@@ -24,7 +24,7 @@ from fastapi.responses import (
 )
 from pydantic import ValidationError
 
-from src.utils.auth import APIKeyMiddleware, parse_api_keys
+from src.utils.auth import APIKeyMiddleware, parse_api_keys, scope_session_id
 from src.utils.build_info import application_version, load_build_info
 from src.utils.config import get_settings
 from src.utils.cors import cors_middleware_kwargs
@@ -808,6 +808,7 @@ async def _prepare_agent_request(
         user_id = getattr(request.state, "user_id", "anonymous")
         operator_role = getattr(request.state, "operator_role", "end_user")
         body.setdefault("session_id", str(uuid.uuid4()))
+        body["session_id"] = scope_session_id(user_id, str(body["session_id"]))
     body["user_id"] = user_id
     metadata = body.setdefault("metadata", {})
     if isinstance(metadata, dict):
@@ -1202,7 +1203,9 @@ async def audit_history_proxy(request: Request, trace_id: str) -> JSONResponse:
     request_id = request.headers.get("X-Request-Id", str(uuid.uuid4()))
     url = f"{settings.audit_url}/history/{trace_id}"
     try:
-        resp = await internal_request("GET", url, headers={"X-Request-Id": request_id})
+        resp = await internal_request(
+            "GET", url, headers=service_headers(trace_id=request_id)
+        )
         return JSONResponse(
             content=resp.json(),
             status_code=resp.status_code,

@@ -164,13 +164,12 @@ def get_privileged_action_terms() -> tuple[str, ...]:
         if not (action.requires_hitl or action.risk_level == RiskLevel.CRITICAL):
             continue
         normalized = action.name.replace("_", " ")
-        terms.add(action.name)
-        terms.add(normalized)
-
         words = normalized.split()
-        if words:
-            terms.add(words[0])
-        if len(words) > 1:
+        if len(words) == 1:
+            terms.add(f"{normalized} ticket")
+        else:
+            terms.add(action.name)
+            terms.add(normalized)
             terms.add(" ".join(words[:2]))
 
     return tuple(sorted(terms, key=lambda item: (-len(item), item)))

@@ -151,52 +151,51 @@ def _mutate_ticket(
 
             generation = get_settings().synthetic_dataset_generation
             norm_id = ticket_id.strip().upper()
-            with pool.connection() as conn, conn.cursor() as cur:
-                # Transactional row lock
-                cur.execute(
-                    "SELECT id, title, status, priority, payload FROM tickets "
-                    "WHERE UPPER(id) = %s AND payload->>'dataset_generation' = %s FOR UPDATE;",
-                    (norm_id, generation),
-                )
-                row = cur.fetchone()
-                if not row:
-                    seed_data = _load_seed_tickets()
-                    found_seed = _find_ticket(seed_data, ticket_id)
+            with pool.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id FROM tickets WHERE UPPER(id) = %s "
+                        "AND payload->>'dataset_generation' = %s;",
+                        (norm_id, generation),
+                    )
+                    exists = cur.fetchone()
+                if not exists:
+                    found_seed = _find_ticket(_load_seed_tickets(), ticket_id)
                     if found_seed:
                         from src.utils.db.tickets import seed_tickets
 
                         seed_tickets(conn, [found_seed], update_on_conflict=False)
-                        cur.execute(
-                            "SELECT id, title, status, priority, payload FROM tickets "
-                            "WHERE UPPER(id) = %s AND payload->>'dataset_generation' = %s FOR UPDATE;",
-                            (norm_id, generation),
-                        )
-                        row = cur.fetchone()
 
-                if not row:
-                    raise ActionExecutionError(
-                        f"Ticket '{ticket_id}' not found in PostgreSQL database."
+                with conn.transaction(), conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id, title, status, priority, payload FROM tickets "
+                        "WHERE UPPER(id) = %s AND payload->>'dataset_generation' = %s FOR UPDATE;",
+                        (norm_id, generation),
                     )
+                    row = cur.fetchone()
+                    if not row:
+                        raise ActionExecutionError(
+                            f"Ticket '{ticket_id}' not found in PostgreSQL database."
+                        )
 
-                payload = row[4] or {}
-                payload["status"] = new_status
-                for k, v in ticket_updates.items():
-                    payload[k] = v
+                    payload = row[4] or {}
+                    payload["status"] = new_status
+                    for k, v in ticket_updates.items():
+                        payload[k] = v
 
-                updated_priority = row[3]
-                if priority_upgrade and updated_priority not in ("high", "critical"):
-                    updated_priority = "high"
-                    payload["priority"] = "high"
+                    updated_priority = row[3]
+                    if priority_upgrade and updated_priority not in ("high", "critical"):
+                        updated_priority = "high"
+                        payload["priority"] = "high"
 
-                cur.execute(
-                    """
-                    UPDATE tickets
-                    SET status = %s, priority = %s, payload = %s, updated_at = CURRENT_TIMESTAMP
-                    WHERE UPPER(id) = %s;
-                    """,
-                    (new_status, updated_priority, json.dumps(payload), norm_id),
-                )
-                conn.commit()
+                    cur.execute(
+                        """
+                        UPDATE tickets
+                        SET status = %s, priority = %s, payload = %s, updated_at = CURRENT_TIMESTAMP
+                        WHERE UPPER(id) = %s;
+                        """,
+                        (new_status, updated_priority, json.dumps(payload), norm_id),
+                    )
 
             log.info(log_event, ticket_id=ticket_id, backend="postgres")
             res: dict[str, Any] = {
@@ -211,7 +210,8 @@ def _mutate_ticket(
         except ActionExecutionError:
             raise
         except Exception as exc:
-            log.warning("ticket_handler.pg_mutate_failed_fallback_file", error=str(exc))
+            log.error("ticket_handler.pg_mutate_failed", error=exc.__class__.__name__)
+            raise ActionExecutionError("Ticket update failed.") from exc
 
     # File-based fallback
     with _tickets_lock:
@@ -396,11 +396,12 @@ def execute_create_ticket(
             from src.utils.config import get_settings
 
             generation = get_settings().synthetic_dataset_generation
-            with pool.connection() as conn, conn.cursor() as cur:
+            with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(712034851);")
                 cur.execute(
                     "SELECT MAX(CAST(SUBSTRING(id FROM 4) AS INTEGER)) FROM tickets "
-                    "WHERE id LIKE 'TK-%' AND payload->>'dataset_generation' = %s;",
-                    (generation,),
+                    "WHERE id LIKE %s AND payload->>'dataset_generation' = %s;",
+                    ("TK-%", generation),
                 )
                 row = cur.fetchone()
                 max_num = row[0] if (row and row[0] is not None) else 13
@@ -410,7 +411,6 @@ def execute_create_ticket(
                     "INSERT INTO tickets (id, title, status, priority, payload) VALUES (%s, %s, %s, %s, %s);",
                     (new_id, payload["title"], "open", valid_prio, json.dumps(payload)),
                 )
-                conn.commit()
             log.info("ticket_handler.create_ticket_pg_success", ticket_id=new_id)
             return {
                 "ticket_id": new_id,
@@ -422,7 +422,8 @@ def execute_create_ticket(
                 "success": True,
             }
         except Exception as exc:
-            log.warning("ticket_handler.pg_create_failed_fallback_file", error=str(exc))
+            log.error("ticket_handler.pg_create_failed", error=exc.__class__.__name__)
+            raise ActionExecutionError("Ticket creation failed.") from exc
 
     with _tickets_lock:
         tickets = _load_tickets()

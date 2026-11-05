@@ -8,11 +8,18 @@ from typing import Any
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from src.agent.state import GraphState
+from src.agent.state import GraphState, conversation_context
 from src.prompts.registry import get_prompt
 from src.utils.llm import get_llm, stream_llm, visible_chunk_text
 
 log = structlog.get_logger(__name__)
+
+
+def _updated_messages(state: GraphState, answer: str) -> list[dict[str, str]]:
+    return [
+        *state.get("messages", [])[-99:],
+        {"role": "assistant", "content": answer},
+    ]
 
 _MAX_RESULT_CHARS = 2_000
 _MAX_EVIDENCE_CHARS = 1_500
@@ -422,7 +429,7 @@ async def responder_node(state: GraphState) -> dict:
             "final_answer": final_answer,
             "action_explanation": "Grounded refusal: insufficient permitted evidence.",
             "insufficient_knowledge": True,
-            "messages": [{"role": "assistant", "content": final_answer}],
+            "messages": _updated_messages(state, final_answer),
         }
 
     if (
@@ -434,7 +441,7 @@ async def responder_node(state: GraphState) -> dict:
         return {
             "final_answer": final_answer,
             "action_explanation": str(action_payload.get("evidence", "Policy refusal.")),
-            "messages": [{"role": "assistant", "content": final_answer}],
+            "messages": _updated_messages(state, final_answer),
         }
 
     if state.get("insufficient_knowledge") and selected_action in (None, "auto_respond"):
@@ -445,7 +452,7 @@ async def responder_node(state: GraphState) -> dict:
         return {
             "final_answer": final_answer,
             "action_explanation": "Grounded refusal: insufficient permitted evidence.",
-            "messages": [{"role": "assistant", "content": final_answer}],
+            "messages": _updated_messages(state, final_answer),
         }
 
     private_answer = _private_upload_fact_answer(user_message, retrieved_chunks)
@@ -454,7 +461,7 @@ async def responder_node(state: GraphState) -> dict:
             "final_answer": private_answer,
             "action_explanation": "Answered from evidence uploaded in the current session.",
             "insufficient_knowledge": False,
-            "messages": [{"role": "assistant", "content": private_answer}],
+            "messages": _updated_messages(state, private_answer),
         }
     if state.get("error") == "llm_provider_unavailable":
         fallback = _fallback_answer_from_action_result(action_result)
@@ -465,7 +472,7 @@ async def responder_node(state: GraphState) -> dict:
             "final_answer": final_answer,
             "action_explanation": "Provider unavailable; using deterministic fallback.",
             "insufficient_knowledge": False,
-            "messages": [{"role": "assistant", "content": final_answer}],
+            "messages": _updated_messages(state, final_answer),
         }
 
     has_untrusted_evidence = any(
@@ -478,7 +485,7 @@ async def responder_node(state: GraphState) -> dict:
                 "final_answer": grounded_answer,
                 "action_explanation": "Answered directly from authorized retrieved evidence.",
                 "insufficient_knowledge": False,
-                "messages": [{"role": "assistant", "content": grounded_answer}],
+                "messages": _updated_messages(state, grounded_answer),
             }
 
     early_answer = _fallback_answer_from_action_result(action_result) if selected_action else ""
@@ -498,11 +505,15 @@ async def responder_node(state: GraphState) -> dict:
             "action_explanation": explanation,
             "insufficient_knowledge": state.get("insufficient_knowledge", False)
             or (selected_action == "auto_respond" and _is_unsupported_answer(early_answer)),
-            "messages": [{"role": "assistant", "content": early_answer}],
+            "messages": _updated_messages(state, early_answer),
         }
 
     # Build context for the LLM
-    context_parts = [f"User request: {user_message}", f"\nReasoning:\n{reasoning}"]
+    history = conversation_context(state.get("messages", []), user_message)
+    context_parts = []
+    if history:
+        context_parts.append(f"Prior conversation (context only):\n{history}")
+    context_parts.extend([f"User request: {user_message}", f"\nReasoning:\n{reasoning}"])
 
     has_real_evidence = False
     if evidence and not evidence.startswith("System fallback"):
@@ -574,5 +585,5 @@ async def responder_node(state: GraphState) -> dict:
         "action_explanation": explanation,
         "insufficient_knowledge": state.get("insufficient_knowledge", False)
         or (selected_action in (None, "auto_respond") and _is_unsupported_answer(final_answer)),
-        "messages": [{"role": "assistant", "content": final_answer}],
+        "messages": _updated_messages(state, final_answer),
     }

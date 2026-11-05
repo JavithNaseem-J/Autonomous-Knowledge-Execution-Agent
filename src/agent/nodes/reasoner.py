@@ -6,7 +6,7 @@ from typing import Any
 import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from src.agent.state import GraphState
+from src.agent.state import GraphState, conversation_context
 from src.prompts.registry import get_prompt
 from src.utils.constants import TICKET_ID_REGEX
 from src.utils.llm import get_llm, invoke_llm
@@ -83,7 +83,9 @@ async def reasoner_node(state: GraphState) -> dict:
         )
         return {"reasoning": refusal_reasoning, "insufficient_knowledge": True}
 
-    human_content = f"User request: {user_message}\n\nRetrieved knowledge:\n{chunks_text}"
+    history = conversation_context(state.get("messages", []), user_message)
+    prior_turns = f"Prior conversation (context only):\n{history}\n\n" if history else ""
+    human_content = f"{prior_turns}User request: {user_message}\n\nRetrieved knowledge:\n{chunks_text}"
 
     try:
         llm = get_llm()

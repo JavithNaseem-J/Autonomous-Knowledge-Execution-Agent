@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 from typing import Any
@@ -20,6 +21,15 @@ def safe_compare_tokens(token1: str, token2: str) -> bool:
     if not token1 or not token2:
         return False
     return secrets.compare_digest(token1, token2)
+
+
+def scope_session_id(user_id: str, session_id: str) -> str:
+    """Return a stable session key isolated to one authenticated user."""
+    owner = hashlib.sha256(user_id.encode()).hexdigest()[:32]
+    prefix = f"u{owner}_"
+    if session_id.startswith(prefix):
+        return session_id
+    return f"{prefix}{hashlib.sha256(session_id.encode()).hexdigest()}"
 
 
 def verify_service_token(

@@ -7,7 +7,7 @@ import structlog
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from src.agent.state import GraphState
+from src.agent.state import GraphState, conversation_context
 from src.prompts.registry import get_prompt
 from src.safety.policy_engine import (
     get_policy_engine,
@@ -58,7 +58,9 @@ async def decider_node(state: GraphState) -> dict:
     operator_role = state.get("operator_role", "end_user")
     reasoning = state.get("reasoning", "No reasoning available.")
 
-    human_content = f"User request: {user_message}\n\nAnalysis:\n{reasoning}"
+    history = conversation_context(state.get("messages", []), user_message)
+    prior_turns = f"Prior conversation (context only):\n{history}\n\n" if history else ""
+    human_content = f"{prior_turns}User request: {user_message}\n\nAnalysis:\n{reasoning}"
 
     try:
         available_actions = _get_available_actions_prompt()

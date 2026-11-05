@@ -23,7 +23,6 @@ def cors_middleware_kwargs() -> dict[str, Any]:
     else:
         cors_kwargs = {
             "allow_origins": allowed_cors_origins,
-            "allow_origin_regex": r"https://.*\.onrender\.com|http://localhost:.*",
             "allow_credentials": True,
         }
 

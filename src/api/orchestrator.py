@@ -153,7 +153,7 @@ async def _reaper_loop(app: FastAPI) -> None:
         try:
             pool = getattr(app.state, "conn_pool", None)
             if pool is not None and loop_count % 30 == 0:
-                prune_stale_checkpoints(pool)
+                await asyncio.to_thread(prune_stale_checkpoints, pool)
         except Exception as exc:
             log.error("reaper.loop_error", error=str(exc))
 
@@ -168,34 +168,7 @@ def prune_stale_checkpoints(pool: ConnectionPool | None) -> dict[str, int]:
         return deleted_counts
     try:
         with pool.connection() as conn, conn.cursor() as cur:
-            # 1. Prune checkpoints & writes for timed-out approvals older than 1 hour
-            cur.execute(
-                """
-                WITH stale AS (
-                    SELECT session_id
-                    FROM approval_map
-                    WHERE status = 'timeout' AND resolved_at < NOW() - INTERVAL '1 hour'
-                )
-                DELETE FROM checkpoint_writes
-                WHERE thread_id IN (SELECT session_id FROM stale);
-                """
-            )
-            deleted_counts["checkpoint_writes"] += cur.rowcount
-
-            cur.execute(
-                """
-                WITH stale AS (
-                    SELECT session_id
-                    FROM approval_map
-                    WHERE status = 'timeout' AND resolved_at < NOW() - INTERVAL '1 hour'
-                )
-                DELETE FROM checkpoints
-                WHERE thread_id IN (SELECT session_id FROM stale);
-                """
-            )
-            deleted_counts["checkpoints"] += cur.rowcount
-
-            # 2. Public-session checkpoints are temporary even when no approval row exists.
+            # Inactive threads are temporary even when no approval row exists.
             cur.execute(
                 """
                 WITH inactive AS (
@@ -425,7 +398,10 @@ def _initial_state(body: QueryRequest, session_messages: list[dict[str, Any]]) -
         "public_actor_id": body.metadata.get("actor_id", ""),
         "execution_id": body.metadata.get("execution_id", ""),
         "user_message": body.message,
-        "messages": session_messages,
+        "messages": [
+            *session_messages[-98:],
+            {"role": "user", "content": body.message},
+        ],
         "selected_action": None,
         "selected_actions": None,
         "action_payload": None,
@@ -819,7 +795,9 @@ async def run_stream(body: QueryRequest) -> StreamingResponse:
     except Exception as exc:
         log.warning("orchestrator.stream_stale_hitl_clear_failed", error=str(exc))
 
-    async def event_generator() -> AsyncGenerator[str, None]:
+    async def event_generator(
+        cache_lookup: tuple[Any, Any, Any] | None = None,
+    ) -> AsyncGenerator[str, None]:
         import json
         import time
 
@@ -827,7 +805,9 @@ async def run_stream(body: QueryRequest) -> StreamingResponse:
         last_ping = start
         first_delta_emitted = False
 
-        cached_response, cache_query_value, cache_scope = await _semantic_cache_lookup(body)
+        cached_response, cache_query_value, cache_scope = (
+            cache_lookup if cache_lookup is not None else await _semantic_cache_lookup(body)
+        )
         if cached_response is not None:
             yield (
                 "data: "
@@ -999,8 +979,28 @@ async def run_stream(body: QueryRequest) -> StreamingResponse:
             )
             yield f"data: {err_payload}\n\n"
 
+    async def bounded_event_generator() -> AsyncGenerator[str, None]:
+        cache_lookup = await _semantic_cache_lookup(body)
+        if cache_lookup[0] is not None:
+            async for event in event_generator(cache_lookup):
+                yield event
+            return
+
+        semaphore: asyncio.Semaphore | None = getattr(app.state, "graph_semaphore", None)
+        if semaphore:
+            if semaphore.locked():
+                yield 'data: {"node":"error","status":"error","message":"Server busy."}\n\n'
+                return
+            await semaphore.acquire()
+        try:
+            async for event in event_generator(cache_lookup):
+                yield event
+        finally:
+            if semaphore:
+                semaphore.release()
+
     return StreamingResponse(
-        event_generator(),
+        bounded_event_generator(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -1137,7 +1137,7 @@ async def trigger_prune_checkpoints(
     _token: str = Depends(verify_service_token),
 ) -> dict[str, Any]:
     """Manually trigger stale PostgreSQL checkpoint pruning."""
-    deleted = prune_stale_checkpoints(app.state.conn_pool)
+    deleted = await asyncio.to_thread(prune_stale_checkpoints, app.state.conn_pool)
     return {"status": "success", "deleted": deleted}
 
 

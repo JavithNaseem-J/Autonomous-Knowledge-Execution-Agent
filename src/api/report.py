@@ -47,7 +47,8 @@ _BRIEFING_TEMPLATE = Template(
 {% endfor %}
 <footer>KRAKEN Incident Briefing &bull; Generated {{ export_time }}</footer>
 </body>
-</html>"""
+</html>""",
+    autoescape=True,
 )
 
 
